@@ -20,6 +20,12 @@ Required arrays for both datasets:
 
 ARCTIC additionally requires `x_obj_angle` with shape `[N, T, 1]`. GRAB may include `proc_obj_name`, which is used only to find text descriptions.
 
+For ARCTIC, `scripts/compute_arctic_dmaps.py` builds this archive and `dmap_stats.npz` from the `data.npz` produced by Text2HOI's preprocessing:
+
+```bash
+python scripts/compute_arctic_dmaps.py --source /path/to/Text2HOI/data/arctic/data.npz
+```
+
 ## `dmap_stats.npz`
 
 The four scalar keys are `ldmap_min`, `ldmap_max`, `rdmap_min`, and `rdmap_max`. Training maps each hand's raw distances to `[-1, 1]` independently and clips outliers to that interval.
