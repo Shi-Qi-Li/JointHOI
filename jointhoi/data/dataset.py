@@ -72,6 +72,8 @@ class ProcessedHOIDataset(Dataset):
         random_start=False,
         balance_weights_path=None,
         flat_hand=False,
+        point_order_path=None,
+        object_up_path=None,
     ):
         self.name = name.lower()
         if self.name not in {"grab", "arctic"}:
@@ -79,7 +81,7 @@ class ProcessedHOIDataset(Dataset):
         self.max_nframes = int(max_nframes)
         self.random_start = bool(random_start)
         self.flat_hand = bool(flat_hand)
-        self.object_repository = ObjectRepository(object_path)
+        self.object_repository = ObjectRepository(object_path, point_order_path, object_up_path)
 
         with np.load(data_path, allow_pickle=True) as archive:
             self.data = {key: archive[key] for key in archive.files}
@@ -97,6 +99,8 @@ class ProcessedHOIDataset(Dataset):
         if self.object_names is None:
             raise KeyError("Processed archive needs 'object_name' or 'obj_name'")
         self.processed_object_names = self.data.get("proc_obj_name", self.object_names)
+        # Name used in the prompt, where object_name is only a point-cloud key (hoi_gen).
+        self.text_object_names = self.data.get("text_object", self.object_names)
 
         required = {
             "x_lhand", "x_rhand", "x_obj", "is_lhand", "is_rhand",
@@ -163,6 +167,10 @@ class ProcessedHOIDataset(Dataset):
         right_raw = _pad(
             self.data["rhand_min_dist_raw"][index][start:], self.max_nframes, 1024
         )
+        object_name = str(self.object_names[index])
+        if self.object_repository.orders is not None:
+            order = self.object_repository.orders[object_name]
+            left_raw, right_raw = left_raw[:, order], right_raw[:, order]
         left_range = max(self.ldmap_max - self.ldmap_min, 1e-8)
         right_range = max(self.rdmap_max - self.rdmap_min, 1e-8)
         left = np.clip(2.0 * (left_raw - self.ldmap_min) / left_range - 1.0, -1.0, 1.0)
@@ -172,7 +180,6 @@ class ProcessedHOIDataset(Dataset):
         if not is_rhand:
             right.fill(0.0)
 
-        object_name = str(self.object_names[index])
         obj = self.object_repository.get(object_name)
         normalized_pc, centroid, scale = normalize_point_cloud(obj["points"])
         valid = np.arange(self.max_nframes) < used_length
@@ -186,10 +193,17 @@ class ProcessedHOIDataset(Dataset):
             "normalized_obj_pc": normalized_pc.astype(np.float32),
             "obj_cent": centroid,
             "obj_scale": scale,
+            "obj_up": obj["up"],
+            "obj_top": (
+                np.zeros(len(normalized_pc), dtype=np.float32) if obj["top_mask"] is None
+                else obj["top_mask"].astype(np.float32)
+            ),
             "valid_mask_lhand": valid & is_lhand,
             "valid_mask_rhand": valid & is_rhand,
             "valid_mask_obj": valid,
-            "text": self._prompt(index, action, object_name, is_lhand, is_rhand),
+            "text": self._prompt(
+                index, action, str(self.text_object_names[index]), is_lhand, is_rhand
+            ),
             "object_name": object_name,
             "is_lhand": is_lhand,
             "is_rhand": is_rhand,

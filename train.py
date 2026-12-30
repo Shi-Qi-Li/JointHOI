@@ -8,8 +8,10 @@ import torch
 from omegaconf import OmegaConf
 
 from jointhoi.data import ProcessedHOIDataset, build_dataloader
+from jointhoi.data.gpu import GPUBatches
 from jointhoi.diffusion import GaussianDiffusion
 from jointhoi.models import JointHOI, PointNetfeat
+from jointhoi.models.condition import build_condition, condition_dim
 from jointhoi.models.text import encode_text, load_clip
 
 
@@ -28,16 +30,6 @@ def load_config(path, overrides):
         config = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
     OmegaConf.resolve(config)
     return config
-
-
-def build_condition(pointnet, points, scale, centroid):
-    with torch.no_grad():
-        features = pointnet(points)
-        if features.ndim == 3:
-            features = features[:, 0]
-    if scale.ndim == 1:
-        scale = scale[:, None]
-    return torch.cat([features, scale, centroid], dim=-1)
 
 
 def make_scheduler(optimizer, warmup_steps, total_steps):
@@ -88,20 +80,28 @@ def main():
         torch.cuda.manual_seed_all(config.seed)
 
     dataset = ProcessedHOIDataset(**OmegaConf.to_container(config.dataset, resolve=True))
-    dataloader = build_dataloader(
-        dataset,
-        batch_size=config.train.batch_size,
-        num_workers=config.train.num_workers,
-        balance_weights_path=config.dataset.get("balance_weights_path"),
-    )
+    object_points = bool(config.model.get("object_points", False))
     pointnet = load_pointnet(config, device)
     clip_model = load_clip(config.clip_version, device)
+    if config.train.get("gpu_data", False):  # whole archive on the GPU, about 3x faster
+        torch.backends.cuda.matmul.allow_tf32 = True
+        dataloader = GPUBatches(
+            dataset, config.train.batch_size, config.dataset.get("balance_weights_path"), device,
+            lambda prompts: encode_text(clip_model, prompts, device),
+        )
+    else:
+        dataloader = build_dataloader(
+            dataset,
+            batch_size=config.train.batch_size,
+            num_workers=config.train.num_workers,
+            balance_weights_path=config.dataset.get("balance_weights_path"),
+        )
 
     model = JointHOI(
         hand_nfeats=99,
         obj_nfeats=config.model.obj_nfeats,
         dmap_nfeats=2048,
-        cond_dim=1092,
+        cond_dim=condition_dim(object_points),
         latent_dim=config.model.latent_dim,
         ff_size=config.model.ff_size,
         num_layers=config.model.num_layers,
@@ -109,6 +109,7 @@ def main():
         dropout=config.model.dropout,
         max_nframes=config.dataset.max_nframes,
         num_train_timesteps=config.diffusion.steps,
+        pointwise_maps=bool(config.model.get("pointwise_maps", False)),
     ).to(device)
     diffusion = GaussianDiffusion(
         steps=config.diffusion.steps,
@@ -135,11 +136,19 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(config, output / "config.yaml")
     weights = OmegaConf.to_container(config.train.loss_weights, resolve=True)
+    # Keep one checkpoint, step_<max_steps>.pth: no best.pth, last.pth or intermediate ones.
+    only_final = bool(config.train.get("only_final", False))
     iterator = iter(dataloader)
     running = 0.0
     model.train()
 
+    arctic_from = config.train.get("arctic_only_from")  # leave hoi_gen out from this step on
+    if arctic_from is not None and not config.train.get("gpu_data", False):
+        raise ValueError("train.arctic_only_from needs train.gpu_data=true")
+
     for step in range(start_step, config.train.max_steps):
+        if arctic_from is not None and step == arctic_from:
+            dataloader.only_arctic()
         try:
             batch = next(iterator)
         except StopIteration:
@@ -150,7 +159,7 @@ def main():
             key: batch[key].to(device, non_blocking=True)
             for key in (
                 "x_lhand", "x_rhand", "x_obj", "x_dmap", "normalized_obj_pc",
-                "obj_scale", "obj_cent", "valid_mask_lhand", "valid_mask_rhand",
+                "obj_scale", "obj_cent", "obj_top", "obj_up", "valid_mask_lhand", "valid_mask_rhand",
                 "valid_mask_obj",
             )
         }
@@ -159,8 +168,13 @@ def main():
             tensors["normalized_obj_pc"],
             tensors["obj_scale"],
             tensors["obj_cent"],
+            tensors["obj_top"],
+            tensors["obj_up"],
+            object_points,
         )
-        text = encode_text(clip_model, list(batch["text"]), device)
+        text = batch["text"]
+        if not torch.is_tensor(text):
+            text = encode_text(clip_model, list(text), device)
 
         keep_dmap = torch.rand(len(text), device=device) >= config.train.dmap_dropout
         x_dmap = tensors["x_dmap"].clone()
@@ -199,13 +213,13 @@ def main():
             )
             running = 0.0
 
-        if float(loss.detach()) < best_loss:
+        if not only_final and float(loss.detach()) < best_loss:
             best_loss = float(loss.detach())
             torch.save(
                 {"global_step": current_step, "model": model.state_dict(), "best_loss": best_loss},
                 output / "best.pth",
             )
-        if current_step % config.train.save_every == 0:
+        if not only_final and current_step % config.train.save_every == 0:
             save_checkpoint(
                 output / f"step_{current_step}.pth",
                 model,
@@ -215,8 +229,12 @@ def main():
                 best_loss,
             )
 
+    final = f"step_{config.train.max_steps}.pth" if only_final else "last.pth"
+    if config.train.get("final_model_only", False):  # 1.2 GB instead of 3.5 GB, cannot be resumed
+        torch.save({"global_step": config.train.max_steps, "model": model.state_dict()}, output / final)
+        return
     save_checkpoint(
-        output / "last.pth", model, optimizer, scheduler, config.train.max_steps, best_loss
+        output / final, model, optimizer, scheduler, config.train.max_steps, best_loss
     )
 
 

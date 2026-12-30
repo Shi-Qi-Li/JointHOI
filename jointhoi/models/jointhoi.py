@@ -3,6 +3,9 @@ import math
 import torch
 from torch import nn
 
+from .condition import FEATURE_DIM
+from .pointwise import PointwiseMaps
+
 
 class JointHOI(nn.Module):
     """Transformer denoiser over concatenated motion and dual distance maps.
@@ -24,6 +27,7 @@ class JointHOI(nn.Module):
         activation="gelu",
         max_nframes=64,
         num_train_timesteps=1000,
+        pointwise_maps=False,
         **kwargs,
     ):
         super().__init__()
@@ -37,11 +41,15 @@ class JointHOI(nn.Module):
         nn.init.normal_(self.null_dmap, mean=0.0, std=1e-6)
 
         max_length = max(max_nframes + 2, num_train_timesteps)
+        self.maps = PointwiseMaps(latent_dim) if pointwise_maps else None
+        if pointwise_maps:  # the points are read by self.maps
+            self.total_input_feats -= dmap_nfeats
+            cond_dim = FEATURE_DIM + 3
         self.input_process = nn.Linear(self.total_input_feats, latent_dim)
         self.output_lhand = nn.Linear(latent_dim, hand_nfeats)
         self.output_rhand = nn.Linear(latent_dim, hand_nfeats)
         self.output_obj = nn.Linear(latent_dim, obj_nfeats)
-        self.output_dmap = nn.Linear(latent_dim, dmap_nfeats)
+        self.output_dmap = None if pointwise_maps else nn.Linear(latent_dim, dmap_nfeats)
 
         self.sequence_pos_encoder = PositionalEncoding(latent_dim, dropout, max_length)
         self.embed_timestep = TimestepEmbedder(latent_dim, self.sequence_pos_encoder)
@@ -75,11 +83,20 @@ class JointHOI(nn.Module):
         valid_mask_obj=None,
     ):
         batch_size, frames = x_lhand.shape[:2]
-        joint_input = torch.cat([x_lhand, x_rhand, x_obj, x_dmap], dim=-1)
-        frame_tokens = self.input_process(joint_input)
+        if self.maps is None:
+            frame_tokens = self.input_process(torch.cat([x_lhand, x_rhand, x_obj, x_dmap], dim=-1))
+        else:
+            read, write, bias, shape = self.maps.encode(obj_feat_final)
+            frame_tokens = self.input_process(torch.cat([x_lhand, x_rhand, x_obj], dim=-1))
+            frame_tokens = frame_tokens + self.maps.read_maps(x_dmap, read)
+            obj_feat_final = torch.cat(
+                [obj_feat_final[:, :FEATURE_DIM], obj_feat_final[:, -3:]], dim=1
+            )
         time_token = self.embed_timestep(timestep)
         condition = torch.cat([obj_feat_final, enc_text], dim=1)
         condition_token = self.condition_encoder(condition).unsqueeze(1)
+        if self.maps is not None:
+            condition_token = condition_token + shape.unsqueeze(1)
         sequence = torch.cat([condition_token, time_token, frame_tokens], dim=1)
         sequence = self.sequence_pos_encoder(sequence)
 
@@ -98,7 +115,8 @@ class JointHOI(nn.Module):
             self.output_lhand(output),
             self.output_rhand(output),
             self.output_obj(output),
-            self.output_dmap(output),
+            self.output_dmap(output) if self.maps is None
+            else self.maps.write_maps(output, write, bias),
         )
 
 
