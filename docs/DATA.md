@@ -62,7 +62,7 @@ A distance map has one value per object point, in the archive's point order. Tha
 | `train.arctic_only_from=N` | Leaves hoi_gen out from step N on (needs `train.gpu_data`) |
 | `train.final_model_only=true` | With `train.only_final`, saves weights only; cannot be resumed |
 
-`scripts/build_hoigen_folds.py --adapt --refine hoigen_data=arctic_hoigen_refined` improves the hoi_gen clips (`scripts/refine_hoigen.py`): open and close clips are stretched towards the object's joint limit, and hands are refitted on resized objects. This is the best hoi_gen data so far; write its sampling weights with `scripts/build_hoigen_arms.py --root data/arctic_hoigen_refined`. `scripts/refit_samples.py --run <run>` moves the hands of generated clips out of the object after sampling, using only the clip's own distance map. Apply it to every model you compare.
+`scripts/build_hoigen_folds.py --adapt --refine hoigen_data=arctic_hoigen_refined` improves the hoi_gen clips (`scripts/refine_hoigen.py`): open and close clips are stretched towards the object's joint limit, and hands are refitted on resized objects. This is the best hoi_gen data so far; write its sampling weights with `scripts/build_hoigen_arms.py --root data/arctic_hoigen_refined`.
 
 `scripts/build_hoigen_arms.py` sets aside 160 hoi_gen objects and writes the sampling weights of the arms `full`, `tenth` and `unrelated`. `scripts/score_unseen.py` measures contact, whether the right part is held, orientation and joint motion.
 

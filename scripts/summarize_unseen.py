@@ -21,7 +21,7 @@ def per_object(scores, kind):
 
 
 def main():
-    ours, held, standard, real, refit, refit_standard = (defaultdict(dict) for _ in range(6))
+    ours, held, standard, real = (defaultdict(dict) for _ in range(4))
     for run in sorted((ROOT / "runs").glob("main_*")):
         fold, arm, seed = re.fullmatch(r"main_([ABC])_(\w+)_s(\d+)", run.name).groups()
         if not (run / "test_5x/scores.json").exists() or not (run / "heldout_test/scores.json").exists():
@@ -36,12 +36,6 @@ def main():
             metrics = json.loads((run / "test_5x/metrics.json").read_text())
             standard[fold, arm][int(seed)] = {k: metrics["generated"][k]["mean"] for k in STANDARD}
             real["standard", fold] = {k: metrics["gt"].get(k, {}).get("mean") for k in STANDARD}
-        if (run / "test_5x_refit/metrics.json").exists():  # scripts/refit_samples.py
-            refit[fold, arm][int(seed)] = per_object(
-                json.loads((run / "test_5x_refit/scores.json").read_text()), "generated"
-            )
-            metrics = json.loads((run / "test_5x_refit/metrics.json").read_text())
-            refit_standard[fold, arm][int(seed)] = {k: metrics["generated"][k]["mean"] for k in STANDARD}
 
     def mean(objects, key):
         values = [row[key] for row in objects.values() if row[key] is not None]
@@ -68,13 +62,6 @@ def main():
         if real["standard", fold]:
             line(f"{fold} real motion", [v if v is not None else np.nan for v in real["standard", fold].values()])
 
-    print(f"\nAFTER THE REFIT OF THE SAMPLES\n{'':34s}" + "".join(f"{k:>9s}" for k in OURS[:5] + STANDARD))
-    for fold in "ABC":
-        for arm in ARMS:
-            for seed, objects in sorted(refit[fold, arm].items()):
-                values = [mean(objects, k) for k in OURS[:5]]
-                line(f"{fold} {arm} seed {seed}", values + [refit_standard[fold, arm][seed][k] for k in STANDARD])
-
     print("\nPER OBJECT, full - arctic (mean over seeds present in both arms)\n" + " " * 34 + "".join(f"{k:>9s}" for k in OURS))
     for fold in "ABC":
         both = sorted(set(ours[fold, "full"]) & set(ours[fold, "arctic"]))
@@ -97,8 +84,7 @@ def main():
 
     plain = lambda table: {" ".join(map(str, k)) if isinstance(k, tuple) else k: v for k, v in table.items() if v}
     (ROOT / "results.json").write_text(json.dumps(
-        {"unseen": plain(ours), "heldout": plain(held), "standard": plain(standard), "real": plain(real),
-         "refit": plain(refit), "refit_standard": plain(refit_standard)}, indent=1
+        {"unseen": plain(ours), "heldout": plain(held), "standard": plain(standard), "real": plain(real)}, indent=1
     ))
 
 

@@ -112,12 +112,11 @@ def smooth_basis(counts, device, spacing=8):
     return torch.block_diag(*blocks).to(device)
 
 
-def refit(data, objects, resized, touched, layers, device, steps=80, batch=32, inside=1.0, close=1.0, hold=0.0,
+def refit(data, objects, resized, touched, layers, device, steps=80, batch=32, inside=1.0, close=1.0,
           log=print):
     """Refit the hands of ``resized`` objects in place. ``touched``: distances before resizing.
 
-    ``inside``, ``close`` and ``hold`` weight leaving the object, staying near the given hand,
-    and not letting go in frames where the given hand touches the object.
+    ``inside`` and ``close`` weight leaving the object and staying near the given hand.
     """
     rows = np.flatnonzero(np.isin(data["object_name"], sorted(resized)))
     motions = unique_motions(data, rows)
@@ -162,15 +161,11 @@ def refit(data, objects, resized, touched, layers, device, steps=80, batch=32, i
                 depth = depths(vertices, points, normals, square)
                 if before is None:
                     before = depth.detach().amax(1)
-                    touching = square.amin((1, 2)) < 0.01 ** 2
                 offset = points - pick(vertices, square.argmin(1))
-                away = (offset.square().sum(-1) + 1e-10).sqrt()
-                gap = (away - TOUCH).clamp_min(0) * contact
-                loose = (away.amin(1) - TOUCH / 2).clamp_min(0) * touching
+                gap = ((offset.square().sum(-1) + 1e-10).sqrt() - TOUCH).clamp_min(0) * contact
                 loss = (
                     (depth * 100).square().sum() * inside
                     + ((gap * 100).square().sum(1) / contact.sum(1).clamp_min(1)).sum() * 20.0
-                    + (loose * 100).square().sum() * hold
                     + ((basis @ move * 100).square().sum() * 0.05 + (basis @ turn).square().sum() * 2.0
                        + (basis @ bend).square().sum() * 0.3) * close
                 )
